@@ -96,7 +96,7 @@ def build_menu_buttons() -> list[list[dict]]:
     groups = _grouped_classes()
     row: list[dict] = []
     for k in groups:
-        row.append({"type": "message", "text": f"🎒 {k}-е"})
+        row.append({"type": "message", "text": f"{k}-е"})
         if len(row) == 4:
             buttons.append(row)
             row = []
@@ -527,7 +527,7 @@ def _class_buttons_only() -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for cls in classes:
-        row.append({"type": "message", "text": f"🎒 {cls}"})
+        row.append({"type": "message", "text": cls})
         if len(row) == 4:
             buttons.append(row)
             row = []
@@ -564,7 +564,7 @@ def _parallel_buttons() -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for k in groups:
-        label = f"🎒 {k}-е"
+        label = f"{k}-е"
         row.append({"type": "message", "text": label})
         if len(row) == 4:
             buttons.append(row)
@@ -585,7 +585,7 @@ def _class_buttons_for_parallel(par: str) -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for cls in classes:
-        row.append({"type": "message", "text": f"🎒 {cls}"})
+        row.append({"type": "message", "text": cls})
         if len(row) == 4:
             buttons.append(row)
             row = []
