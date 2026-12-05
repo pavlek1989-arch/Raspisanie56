@@ -80,7 +80,7 @@ def build_menu_buttons() -> list[list[dict]]:
 
     # Ряд с актировкой (погодная отмена занятий) — сразу под каналом
     buttons.append([
-        {"type": "message", "text": "Узнать об актировке\nтестовый режим"},
+        {"type": "message", "text": "🌡️ Узнать об актировке (тестовый режим)"},
     ])
 
     # Ряд с действиями
@@ -96,7 +96,7 @@ def build_menu_buttons() -> list[list[dict]]:
     groups = _grouped_classes()
     row: list[dict] = []
     for k in groups:
-        row.append({"type": "message", "text": f"{k}-е"})
+        row.append({"type": "message", "text": f"🎒 {k}-е"})
         if len(row) == 4:
             buttons.append(row)
             row = []
@@ -161,6 +161,11 @@ def is_likely_class(text: str) -> bool:
 # Состояние «ждём класс для конкретного дня».
 # Ключ — chat_id строкой, значение — дата, для которой выбирается класс.
 pending_day: dict[str, date] = {}
+
+# Состояние «ждём параллель для актировки»: ключ — chat_id, значение — флаг.
+# Если пользователь нажал «Узнать об актировке» и ещё не выбрал параллель,
+# следующее нажатие «5-е»/«6-е»... обработается как выбор параллели актировки.
+pending_actirovka: set[str] = set()
 
 
 # --- Запоминание класса ученика -------------------------------------------
@@ -353,30 +358,38 @@ AKTIROVKA_DISCLAIMER = (
 )
 
 
-def _answer_actirovka(chat_id, user_id, key: str):
-    """Отвечает на запрос об актировке на сегодня по классу пользователя."""
+def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = ""):
+    """Отвечает на запрос об актировке по параллели (par — «5», «6», ...).
+
+    Актировка публикуется только в день занятий (утром для 1-й смены и около
+    10:00 для 2-й), поэтому поддерживается только «сегодня». Если пользователь
+    явно спросил на будущий день (завтра/понедельник и т.п.) — объясняем это.
+    """
     if not bot:
         return None
-    class_name = get_user_class(key)
-    # Если класс не выбран — просим выбрать, чтобы знать смену.
-    if not class_name:
-        bot.send_message_with_keyboard(
-            chat_id,
-            "Чтобы узнать об актировке, напишите, в каком вы классе (например, 5А).",
-            build_menu_buttons(),
-            user_id=user_id,
+    # Отклоняем запрос про будущий день: актировка на завтра/понедельник не
+    # существует — её объявляют в день занятий по фактической погоде.
+    future_words = ("завтра", "понедельник", "вторник", "среда", "четверг",
+                    "пятница", "послезавтра", "после", "завтрашн")
+    if any(w in requested_tl for w in future_words):
+        reply = (
+            "Актировка объявляется только в день занятий (утром для 1-й смены "
+            "и около 10:00 для 2-й смены) по фактической погоде — заранее, на "
+            "завтра или на следующий день, информации о ней нет.\n\n"
+            + AKTIROVKA_DISCLAIMER
         )
-        return None
+        return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+
     today = today_date()
-    shift = actirovka.shift_for_class(class_name)
+    shift = actirovka.shift_for_parallel(par)
     shift_name = "1‑й смены" if shift == 1 else "2‑й смены"
     try:
         info = actirovka.get_actirovka(today, shift)
     except actirovka.ActirovkaError as exc:
-        log.warning("Актировка: %s", exc)
+        log.warning("Актировка (параллель %s): %s", par, exc)
         reply = (
             f"Не удалось получить данные об актировке на сегодня ({today:%d.%m}) "
-            f"для {class_name} ({shift_name}).\n{AKTIROVKA_DISCLAIMER}"
+            f"для параллели {par}-х ({shift_name}).\n{AKTIROVKA_DISCLAIMER}"
         )
         return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
 
@@ -391,7 +404,7 @@ def _answer_actirovka(chat_id, user_id, key: str):
         verdict = "точных данных нет"
         emoji = "ℹ️"
     lines = [
-        f"{emoji} Актировка для учеников {shift_name} ({class_name}) — {today:%d.%m}:",
+        f"{emoji} Актировка для параллели {par}-х ({shift_name}) — {today:%d.%m}:",
         f"{verdict}.",
     ]
     if info["weather"]:
@@ -428,11 +441,15 @@ def handle_message(chat_id, user_id, text: str):
         msg = "Хорошо! Выберите параллель, затем класс:"
         return bot.send_message_with_keyboard(chat_id, msg, build_menu_buttons(), user_id=user_id)
 
-    # --- 2.5) Выбор параллели («5-е», «6-е»...) — показать классы параллели ---
+    # --- 2.5) Выбор параллели («5-е», «6-е»...) ---
     # Дефис обязателен, чтобы текст «5е» (класс 5Е) не спутался с «5-е».
     mpar = re.fullmatch(r"\s*(\d{1,2})\s*-\s*е\s*", tl)
     if mpar:
         par = mpar.group(1)
+        # Если пользователь ждал выбор параллели для актировки — показываем её.
+        if key in pending_actirovka:
+            pending_actirovka.discard(key)
+            return _answer_actirovka_parallel(chat_id, user_id, par, requested_tl=tl)
         classes = _classes_of_parallel(par)
         if not classes:
             msg = f"Параллель {par}-х не найдена в расписании."
@@ -443,8 +460,12 @@ def handle_message(chat_id, user_id, text: str):
         return bot.send_message_with_keyboard(chat_id, msg, _class_buttons_for_parallel(par), user_id=user_id)
 
     # --- 2.75) Запрос актировки: «Узнать об актировке» / «актировка» / «актированный день» ---
+    # Сначала проверяем, не выбрал ли пользователь параллель для актировки («5-е»).
     if "актиров" in tl or tl in ("узнать об актировке", "актировка", "актированный день", "актированный"):
-        return _answer_actirovka(chat_id, user_id, key)
+        pending_day.pop(key, None)  # актировка не про день расписания
+        pending_actirovka.add(key)
+        msg = "Актировку смотрим по параллели. Выберите параллель (например, 5-е):"
+        return bot.send_message_with_keyboard(chat_id, msg, _parallel_buttons(), user_id=user_id)
 
     # --- 3) Простое приветствие/меню ---
     if tl in ("/start", "привет", "здравствуй", "начать", "старт", "помощь", "/help", "меню"):
@@ -506,7 +527,7 @@ def _class_buttons_only() -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for cls in classes:
-        row.append({"type": "message", "text": cls})
+        row.append({"type": "message", "text": f"🎒 {cls}"})
         if len(row) == 4:
             buttons.append(row)
             row = []
@@ -543,7 +564,7 @@ def _parallel_buttons() -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for k in groups:
-        label = f"{k}-е" if int(k) <= 9 else f"{k}-е"
+        label = f"🎒 {k}-е"
         row.append({"type": "message", "text": label})
         if len(row) == 4:
             buttons.append(row)
@@ -564,7 +585,7 @@ def _class_buttons_for_parallel(par: str) -> list[list[dict]]:
     buttons: list[list[dict]] = []
     row: list[dict] = []
     for cls in classes:
-        row.append({"type": "message", "text": cls})
+        row.append({"type": "message", "text": f"🎒 {cls}"})
         if len(row) == 4:
             buttons.append(row)
             row = []

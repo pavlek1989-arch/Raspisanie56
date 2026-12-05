@@ -279,15 +279,23 @@ def _parse_article(item: dict, target_date: date, shift: int) -> dict:
     }
 
 
-def shift_for_class(class_name: str) -> int:
-    """Определяет смену по названию класса (первая цифра параллели).
+def shift_for_parallel(par: str | int) -> int:
+    """Определяет смену по номеру параллели.
 
-    Условно: 1-4 классы — первая смена, 5-11 — вторая. Настраивается ниже.
+    Условно: параллели 1-4 — первая смена, 5-11 — вторая. Настраивается ниже.
     """
+    try:
+        n = int(str(par).strip())
+    except (TypeError, ValueError):
+        return 2
+    # Граница смен (по умолчанию 4 класс заканчивает первую смену).
+    boundary = 4
+    return 1 if n <= boundary else 2
+
+
+def shift_for_class(class_name: str) -> int:
+    """Определяет смену по названию класса (первая цифра параллели)."""
     m = re.match(r"\s*(\d{1,2})", str(class_name or ""))
     if not m:
         return 2
-    par = int(m.group(1))
-    # Граница смен (по умолчанию 4 класс заканчивает первую смену).
-    boundary = 4
-    return 1 if par <= boundary else 2
+    return shift_for_parallel(m.group(1))
