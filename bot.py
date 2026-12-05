@@ -16,7 +16,7 @@ import logging
 import os
 import re
 from datetime import datetime, date, timedelta
-from threading import Lock
+from threading import Lock, Thread, Event
 from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 
 from max_client import MaxBotClient, validate_webhook_request
 from schedule_parser import ScheduleParser, normalize_class_name
+import actirovka
 
 load_dotenv()
 
@@ -77,6 +78,11 @@ def build_menu_buttons() -> list[list[dict]]:
         {"type": "link", "text": "📣 Наш канал", "url": CHANNEL_URL},
     ])
 
+    # Ряд с актировкой (погодная отмена занятий) — сразу под каналом
+    buttons.append([
+        {"type": "message", "text": "Узнать об актировке\nтестовый режим"},
+    ])
+
     # Ряд с действиями
     actions = [
         {"type": "message", "text": "Сегодня"},
@@ -107,26 +113,38 @@ def send_main_menu(chat_id, user_id=None) -> None:
     bot.send_message_with_keyboard(chat_id, text, build_menu_buttons(), user_id=user_id)
 
 
-def format_schedule(class_name: str, target: date) -> str:
-    """Формирует текст расписания класса class_name на дату target.
-
-    Ищет лист, название которого соответствует дате.
-    """
-    if parser is None:
-        return "Расписание временно недоступно — таблица не подключена."
-    day = parser.get_schedule_for_date(class_name, target)
-    if not day.lessons:
-        return (
-            f"На {day.day_name} ({target:%d.%m}) расписания для {class_name} пока нет.\n"
-            "Возможно, оно ещё не добавлено — попробуйте зайти чуть позже."
-        )
-    lines = [f"📅 Расписание {class_name} — {day.day_name} {target:%d.%m.%Y}:"]
+def _format_schedule_lessons(class_name: str, day) -> str:
+    """Возвращает блок с уроками расписания (без заголовка)."""
+    lines = []
     for i, lesson in enumerate(day.lessons, start=1):
         num = lesson.period or str(i)
         subj = lesson.subject
         mark = " ⚠️" if lesson.is_change else ""
         room = f" — каб. {lesson.room}" if lesson.room else ""
         lines.append(f"{num}. {subj}{mark}{room}")
+    return "\n".join(lines)
+
+
+def format_schedule(class_name: str, target: date, *, user_id=None) -> str:
+    """Формирует текст расписания класса class_name на дату target.
+
+    Ищет лист, название которого соответствует дате. Если расписания нет,
+    а target — будущий учебный день, подписывает user_id на уведомление.
+    """
+    if parser is None:
+        return "Расписание временно недоступно — таблица не подключена."
+    day = parser.get_schedule_for_date(class_name, target)
+    if not day.lessons:
+        # Если спрашивали про будущий учебный день — предложим уведомить о появлении.
+        if user_id is not None and today_date() < target and target == next_school_day(target):
+            subscribe_to_schedule(user_id, class_name, target)
+        return (
+            f"На {day.day_name} ({target:%d.%m}) расписания для {class_name} пока нет.\n"
+            "Возможно, оно ещё не добавлено — попробуйте зайти чуть позже.\n"
+            "Я пришлю уведомление, как только расписание появится."
+        )
+    lines = [f"📅 Расписание {class_name} — {day.day_name} {target:%d.%m.%Y}:"]
+    lines.append(_format_schedule_lessons(class_name, day))
     return "\n".join(lines)
 
 
@@ -195,6 +213,100 @@ def forget_user_class(key: str) -> bool:
 _load_user_classes()
 
 
+# --- Уведомление о появлении расписания на следующий учебный день ----------
+# Когда пользователь спросил «завтра» и расписания ещё нет, бот запоминает его.
+# Фоновая задача раз в N минут проверяет: если на этот лист появилось
+# расписание — шлём одно уведомление и снимаем подписку.
+SUB_FILE = os.getenv("SUB_FILE", "notify_subs.json")
+_sub_today: dict[str, dict] = {}  # "user_id" (строка) -> {"class": ..., "notify_for": "YYYY-MM-DD"}
+_sub_lock = Lock()
+NOTIFY_INTERVAL_S = int(os.getenv("NOTIFY_INTERVAL_S", "600"))  # 10 минут
+
+
+def _load_subs() -> None:
+    global _sub_today
+    try:
+        with open(SUB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _sub_today = {str(k): v for k, v in data.items()}
+    except (FileNotFoundError, ValueError, OSError):
+        _sub_today = {}
+
+
+def _save_subs() -> None:
+    try:
+        with open(SUB_FILE, "w", encoding="utf-8") as f:
+            json.dump(_sub_today, f, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        log.warning("Не удалось сохранить %s: %s", SUB_FILE, exc)
+
+
+def next_school_day(start: date) -> date:
+    """Ближайшая учебная дата (пн-пт), начиная с start (самый день тоже подходит)."""
+    d = start
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d
+
+
+def subscribe_to_schedule(user_id, class_name: str, target: date) -> None:
+    """Запоминает, что классу class_name нужно уведомление на дату target."""
+    if user_id is None:
+        return
+    with _sub_lock:
+        _sub_today[str(user_id)] = {"class": class_name, "notify_for": target.isoformat()}
+        _save_subs()
+
+
+def _notify_loop(stop: Event) -> None:
+    """Фоновая задача: опрашивает подписки и шлёт уведомления при появлении расписания."""
+    while not stop.is_set():
+        stop.wait(NOTIFY_INTERVAL_S)
+        if parser is None or bot is None:
+            continue
+        now = today_date()
+        with _sub_lock:
+            subs = dict(_sub_today)
+        for key, sub in subs.items():
+            try:
+                target = date.fromisoformat(sub["notify_for"])
+            except (KeyError, ValueError):
+                _remove_sub(key)
+                continue
+            # День прошёл — подписка неактуальна
+            if target < now:
+                _remove_sub(key)
+                continue
+            try:
+                day = parser.get_schedule_for_date(sub["class"], target)
+            except Exception:
+                log.exception("Ошибка проверки подписки %s", key)
+                continue
+            if not day.lessons:
+                continue  # ещё нет — ждём
+            text = (
+                f"📅 Расписание на {day.day_name} ({target:%d.%m}) для {sub['class']} появилось!\n"
+                + _format_schedule_lessons(sub["class"], day)
+            )
+            try:
+                bot.send_message_to_user(int(key), text)
+            except Exception:
+                log.exception("Не удалось отправить уведомление %s", key)
+                continue
+            _remove_sub(key)
+
+
+def _remove_sub(key: str) -> None:
+    with _sub_lock:
+        if key in _sub_today:
+            del _sub_today[key]
+            _save_subs()
+
+
+_load_subs()
+
+
 def _resolve_target_date(tl: str) -> date | None:
     """Возвращает дату по тексту запроса ('сегодня'/'завтра'/'понедельник') или None."""
     if "завтра" in tl:
@@ -233,6 +345,63 @@ def weekend_buttons() -> list[list[dict]]:
     return [[{"type": "message", "text": "Понедельник"}], *build_menu_buttons()]
 
 
+# Служебная константа-дисклеймер для функции актировок.
+AKTIROVKA_DISCLAIMER = (
+    "⚠️ Функция работает в тестовом режиме и носит справочный характер.\n"
+    "Для уточнения информации обращайтесь в ЕЦОР по телефону 45-15-20 "
+    "или на сайт администрации города Тюмени tyumen-city.ru."
+)
+
+
+def _answer_actirovka(chat_id, user_id, key: str):
+    """Отвечает на запрос об актировке на сегодня по классу пользователя."""
+    if not bot:
+        return None
+    class_name = get_user_class(key)
+    # Если класс не выбран — просим выбрать, чтобы знать смену.
+    if not class_name:
+        bot.send_message_with_keyboard(
+            chat_id,
+            "Чтобы узнать об актировке, напишите, в каком вы классе (например, 5А).",
+            build_menu_buttons(),
+            user_id=user_id,
+        )
+        return None
+    today = today_date()
+    shift = actirovka.shift_for_class(class_name)
+    shift_name = "1‑й смены" if shift == 1 else "2‑й смены"
+    try:
+        info = actirovka.get_actirovka(today, shift)
+    except actirovka.ActirovkaError as exc:
+        log.warning("Актировка: %s", exc)
+        reply = (
+            f"Не удалось получить данные об актировке на сегодня ({today:%d.%m}) "
+            f"для {class_name} ({shift_name}).\n{AKTIROVKA_DISCLAIMER}"
+        )
+        return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+
+    # Строим ответ.
+    if info["active"] is True:
+        verdict = "занятия отменяются — актированный день"
+        emoji = "❄️"
+    elif info["active"] is False:
+        verdict = "занятия не отменяются"
+        emoji = "✅"
+    else:
+        verdict = "точных данных нет"
+        emoji = "ℹ️"
+    lines = [
+        f"{emoji} Актировка для учеников {shift_name} ({class_name}) — {today:%d.%m}:",
+        f"{verdict}.",
+    ]
+    if info["weather"]:
+        lines.append(f"Погода: {info['weather']}.")
+    lines.append("")
+    lines.append(AKTIROVKA_DISCLAIMER)
+    reply = "\n".join(lines)
+    return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+
+
 def handle_message(chat_id, user_id, text: str):
     """Главная логика: что ответить пользователю."""
     if not bot:
@@ -248,7 +417,7 @@ def handle_message(chat_id, user_id, text: str):
         target_date = pending_day.pop(key)
         class_name = normalize_class_name(t)
         set_user_class(key, class_name)  # запоминаем класс
-        reply = format_schedule(class_name, target_date)
+        reply = format_schedule(class_name, target_date, user_id=user_id)
         return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
 
     # --- 2) Кнопка/команда «Изменить класс»: забываем запомненный класс и показываем выбор ---
@@ -273,6 +442,10 @@ def handle_message(chat_id, user_id, text: str):
         msg = f"Выберите класс из {par}-х:"
         return bot.send_message_with_keyboard(chat_id, msg, _class_buttons_for_parallel(par), user_id=user_id)
 
+    # --- 2.75) Запрос актировки: «Узнать об актировке» / «актировка» / «актированный день» ---
+    if "актиров" in tl or tl in ("узнать об актировке", "актировка", "актированный день", "актированный"):
+        return _answer_actirovka(chat_id, user_id, key)
+
     # --- 3) Простое приветствие/меню ---
     if tl in ("/start", "привет", "здравствуй", "начать", "старт", "помощь", "/help", "меню"):
         saved = get_user_class(key)
@@ -293,7 +466,7 @@ def handle_message(chat_id, user_id, text: str):
         saved = get_user_class(key)
         if saved:
             # класс уже выбран — сразу показываем расписание
-            reply = format_schedule(saved, target_date)
+            reply = format_schedule(saved, target_date, user_id=user_id)
             return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
         # класса ещё нет — просим выбрать (двухступенчато: параллель → класс)
         pending_day[key] = target_date
@@ -315,7 +488,7 @@ def handle_message(chat_id, user_id, text: str):
         wm = weekend_message(today_date(), tl)
         if wm:
             return bot.send_message_with_keyboard(chat_id, wm, weekend_buttons(), user_id=user_id)
-        reply = format_schedule(saved, today_date())
+        reply = format_schedule(saved, today_date(), user_id=user_id)
         return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
 
     # --- 7) Не распознали ---
@@ -421,7 +594,7 @@ def _answer_for_day(chat_id, user_id, target_date: date, requested_class=None, c
             user_id=user_id,
         )
         return None
-    reply = format_schedule(requested_class, target_date)
+    reply = format_schedule(requested_class, target_date, user_id=user_id)
     return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
 
 
@@ -522,4 +695,7 @@ if __name__ == "__main__":
     debug = os.getenv("FLASK_DEBUG", "").lower() in ("1", "true", "yes")
     # threaded=True: Werkzeug-сервер иначе обрабатывает запросы последовательно
     # (однопоточно), что превращает параллельные webhook-события в очередь.
+    # Фоновый опрос подписок на появление расписания — отдельный поток.
+    _stop = Event()
+    Thread(target=_notify_loop, args=(_stop,), daemon=True, name="schedule-notifier").start()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8000")), debug=debug, threaded=True)
