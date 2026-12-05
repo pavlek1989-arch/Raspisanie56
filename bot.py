@@ -378,7 +378,7 @@ def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = "
             "завтра или на следующий день, информации о ней нет.\n\n"
             + AKTIROVKA_DISCLAIMER
         )
-        return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+        return bot.send_message_with_keyboard(chat_id, reply, actirovka_result_buttons(), user_id=user_id)
 
     today = today_date()
     shift = actirovka.shift_for_parallel(par)
@@ -391,7 +391,7 @@ def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = "
             f"Не удалось получить данные об актировке на сегодня ({today:%d.%m}) "
             f"для параллели {par}-х ({shift_name}).\n{AKTIROVKA_DISCLAIMER}"
         )
-        return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+        return bot.send_message_with_keyboard(chat_id, reply, actirovka_result_buttons(), user_id=user_id)
 
     # Строим ответ.
     if info["active"] is True:
@@ -412,7 +412,7 @@ def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = "
     lines.append("")
     lines.append(AKTIROVKA_DISCLAIMER)
     reply = "\n".join(lines)
-    return bot.send_message_with_keyboard(chat_id, reply, build_menu_buttons(), user_id=user_id)
+    return bot.send_message_with_keyboard(chat_id, reply, actirovka_result_buttons(), user_id=user_id)
 
 
 def handle_message(chat_id, user_id, text: str):
@@ -423,6 +423,13 @@ def handle_message(chat_id, user_id, text: str):
     t = (text or "").strip()
     tl = t.lower()
     key = str(chat_id) if chat_id is not None else str(user_id)
+
+    # --- 0) Возврат из актировки к расписанию ---
+    if "к расписанию" in tl:
+        pending_actirovka.discard(key)
+        pending_day.pop(key, None)
+        msg = "Расписание. Выберите параллель, затем класс:"
+        return bot.send_message_with_keyboard(chat_id, msg, build_menu_buttons(), user_id=user_id)
 
     # --- 1) Состояние «ждём класс для дня» (пользователь выбирает класс после «Сегодня/Завтра/день») ---
     # «5-е» сюда не попадает: это выбор параллели, а не класс.
@@ -465,7 +472,7 @@ def handle_message(chat_id, user_id, text: str):
         pending_day.pop(key, None)  # актировка не про день расписания
         pending_actirovka.add(key)
         msg = "Актировку смотрим по параллели. Выберите параллель (например, 5-е):"
-        return bot.send_message_with_keyboard(chat_id, msg, _parallel_buttons(), user_id=user_id)
+        return bot.send_message_with_keyboard(chat_id, msg, actirovka_parallel_buttons(), user_id=user_id)
 
     # --- 3) Простое приветствие/меню ---
     if tl in ("/start", "привет", "здравствуй", "начать", "старт", "помощь", "/help", "меню"):
@@ -572,6 +579,18 @@ def _parallel_buttons() -> list[list[dict]]:
     if row:
         buttons.append(row)
     return buttons
+
+
+def actirovka_parallel_buttons() -> list[list[dict]]:
+    """Кнопки выбора параллели для актировки + возврат к расписанию."""
+    buttons = _parallel_buttons()
+    buttons.append([{"type": "message", "text": "📚 К расписанию"}])
+    return buttons
+
+
+def actirovka_result_buttons() -> list[list[dict]]:
+    """Кнопки к ответу актировки: возврат к расписанию + меню."""
+    return [[{"type": "message", "text": "📚 К расписанию"}], *build_menu_buttons()]
 
 
 def _classes_of_parallel(par: str) -> list[str]:
