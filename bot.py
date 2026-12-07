@@ -162,10 +162,10 @@ def is_likely_class(text: str) -> bool:
 # Ключ — chat_id строкой, значение — дата, для которой выбирается класс.
 pending_day: dict[str, date] = {}
 
-# Состояние «ждём параллель для актировки»: ключ — chat_id, значение — флаг.
-# Если пользователь нажал «Узнать об актировке» и ещё не выбрал параллель,
-# следующее нажатие «5-е»/«6-е»... обработается как выбор параллели актировки.
-pending_actirovka: set[str] = set()
+# Состояние «выбор актировки»: ключ — chat_id, значение — выбранная смена (1/2)
+# или None (ещё не выбрана). После выбора смены спрашиваем параллель, затем
+# показываем актировку для этой смены и параллели.
+pending_actirovka: dict[str, int | None] = {}
 
 
 # --- Запоминание класса ученика -------------------------------------------
@@ -358,8 +358,10 @@ AKTIROVKA_DISCLAIMER = (
 )
 
 
-def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = ""):
+def _answer_actirovka_parallel(chat_id, user_id, par: str, shift: int, requested_tl: str = ""):
     """Отвечает на запрос об актировке по параллели (par — «5», «6», ...).
+
+    shift — смена (1 или 2), выбранная пользователем из его сообщения.
 
     Актировка публикуется только в день занятий (утром для 1-й смены и около
     10:00 для 2-й), поэтому поддерживается только «сегодня». Если пользователь
@@ -381,8 +383,7 @@ def _answer_actirovka_parallel(chat_id, user_id, par: str, requested_tl: str = "
         return bot.send_message_with_keyboard(chat_id, reply, actirovka_result_buttons(), user_id=user_id)
 
     today = today_date()
-    shift = actirovka.shift_for_parallel(par)
-    shift_name = "1‑й смены" if shift == 1 else "2‑й смены"
+    shift_name = "1-й смены" if shift == 1 else "2-й смены"
     try:
         info = actirovka.get_actirovka(today, shift)
     except actirovka.ActirovkaError as exc:
@@ -426,7 +427,7 @@ def handle_message(chat_id, user_id, text: str):
 
     # --- 0) Возврат из актировки к расписанию ---
     if "к расписанию" in tl:
-        pending_actirovka.discard(key)
+        pending_actirovka.pop(key, None)
         pending_day.pop(key, None)
         msg = "Расписание. Выберите параллель, затем класс:"
         return bot.send_message_with_keyboard(chat_id, msg, build_menu_buttons(), user_id=user_id)
@@ -448,15 +449,28 @@ def handle_message(chat_id, user_id, text: str):
         msg = "Хорошо! Выберите параллель, затем класс:"
         return bot.send_message_with_keyboard(chat_id, msg, build_menu_buttons(), user_id=user_id)
 
-    # --- 2.5) Выбор параллели («5-е», «6-е»...) ---
+    # --- 2.5) Выбор смены для актировки («1-я смена», «2 смена»...) ---
+    if key in pending_actirovka:
+        shift = parse_actirovka_shift(tl)
+        if shift is not None:
+            pending_actirovka[key] = shift
+            msg = "Актировку смотрим по параллели. Выберите параллель (например, 5-е):"
+            return bot.send_message_with_keyboard(chat_id, msg, actirovka_parallel_buttons(), user_id=user_id)
+
+    # --- 2.5b) Выбор параллели («5-е», «6-е»...) ---
     # Дефис обязателен, чтобы текст «5е» (класс 5Е) не спутался с «5-е».
     mpar = re.fullmatch(r"\s*(\d{1,2})\s*-\s*е\s*", tl)
     if mpar:
         par = mpar.group(1)
         # Если пользователь ждал выбор параллели для актировки — показываем её.
         if key in pending_actirovka:
-            pending_actirovka.discard(key)
-            return _answer_actirovka_parallel(chat_id, user_id, par, requested_tl=tl)
+            shift = pending_actirovka.pop(key)
+            if shift is None:
+                # смена ещё не выбрана — сначала спросим
+                pending_actirovka[key] = None
+                msg = "Для актировки выберите смену:"
+                return bot.send_message_with_keyboard(chat_id, msg, actirovka_shift_buttons(), user_id=user_id)
+            return _answer_actirovka_parallel(chat_id, user_id, par, shift=shift, requested_tl=tl)
         classes = _classes_of_parallel(par)
         if not classes:
             msg = f"Параллель {par}-х не найдена в расписании."
@@ -467,10 +481,15 @@ def handle_message(chat_id, user_id, text: str):
         return bot.send_message_with_keyboard(chat_id, msg, _class_buttons_for_parallel(par), user_id=user_id)
 
     # --- 2.75) Запрос актировки: «Узнать об актировке» / «актировка» / «актированный день» ---
-    # Сначала проверяем, не выбрал ли пользователь параллель для актировки («5-е»).
     if "актиров" in tl or tl in ("узнать об актировке", "актировка", "актированный день", "актированный"):
         pending_day.pop(key, None)  # актировка не про день расписания
-        pending_actirovka.add(key)
+        shift = parse_actirovka_shift(tl)
+        if shift is None:
+            # смена не указана — спрашиваем
+            pending_actirovka[key] = None
+            msg = "Для актировки выберите смену:"
+            return bot.send_message_with_keyboard(chat_id, msg, actirovka_shift_buttons(), user_id=user_id)
+        pending_actirovka[key] = shift
         msg = "Актировку смотрим по параллели. Выберите параллель (например, 5-е):"
         return bot.send_message_with_keyboard(chat_id, msg, actirovka_parallel_buttons(), user_id=user_id)
 
@@ -586,6 +605,32 @@ def actirovka_parallel_buttons() -> list[list[dict]]:
     buttons = _parallel_buttons()
     buttons.append([{"type": "message", "text": "📚 К расписанию"}])
     return buttons
+
+
+def actirovka_shift_buttons() -> list[list[dict]]:
+    """Кнопки выбора смены для актировки."""
+    return [[
+        {"type": "message", "text": "1-я смена"},
+        {"type": "message", "text": "2-я смена"},
+    ]]
+
+
+def parse_actirovka_shift(text: str) -> int | None:
+    """Определяет смену по тексту: «1 смена», «вторая смена», «2-я» и т.п.
+
+    Возвращает 1 или 2, если смена распознана, иначе None.
+    """
+    tl = (text or "").lower().replace("‑", "-").replace("−", "-")
+    # Цифровая форма: «1 смена», «2-я смена», «1-я смена».
+    m = re.search(r"([12])\s*-\s*(?:я|ая)?\s*смен|([12])\s+смен", tl)
+    if m:
+        return int(m.group(1) or m.group(2))
+    # Словами: «первая/вторая смена».
+    if "перв" in tl and "смен" in tl:
+        return 1
+    if "втор" in tl and "смен" in tl:
+        return 2
+    return None
 
 
 def actirovka_result_buttons() -> list[list[dict]]:
