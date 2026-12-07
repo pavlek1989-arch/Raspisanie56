@@ -408,8 +408,6 @@ def _answer_actirovka_parallel(chat_id, user_id, par: str, shift: int, requested
         f"{emoji} Актировка для параллели {par}-х ({shift_name}) — {today:%d.%m}:",
         f"{verdict}.",
     ]
-    if info["weather"]:
-        lines.append(f"Погода: {info['weather']}.")
     lines.append("")
     lines.append(AKTIROVKA_DISCLAIMER)
     reply = "\n".join(lines)
