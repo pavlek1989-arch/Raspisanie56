@@ -44,6 +44,7 @@ class Lesson:
     subject: str  # название предмета
     room: str  # кабинет ("" если нет)
     is_change: bool = False  # True, если урок помечен как замена (жёлтая заливка)
+    is_online: bool = False  # True, если урок помечен как онлайн (оранжевая заливка)
 
 
 @dataclass
@@ -150,6 +151,8 @@ class ScheduleParser:
         self._sheets_data: dict[str, list[list]] = {}
         # кэш: (имя листа) -> set[(строка, колонка)] жёлтых ячеек (замены)
         self._sheets_yellow: dict[str, set[tuple[int, int]]] = {}
+        # кэш: (имя листа) -> set[(строка, колонка)] оранжевых ячеек (онлайн-уроки)
+        self._sheets_orange: dict[str, set[tuple[int, int]]] = {}
 
     def _resolve_download_url(self) -> str:
         """Превращает публичную ссылку в прямой URL скачивания файла.
@@ -182,6 +185,7 @@ class ScheduleParser:
         self._sheet_names = None
         self._sheets_data.clear()
         self._sheets_yellow.clear()
+        self._sheets_orange.clear()
 
     def _ensure_book(self) -> None:
         if self._book is None or time.monotonic() - self._book_ts >= self.cache_ttl:
@@ -196,13 +200,15 @@ class ScheduleParser:
     def _sheet_rows(self, sheet_title: str) -> list[list]:
         """Возвращает сетку строк листа (свежую в пределах кэша).
 
-        Параллельно запоминает координаты ячеек с жёлтой заливкой (замена урока).
+        Параллельно запоминает координаты ячеек с жёлтой заливкой (замена урока)
+        и с оранжевой заливкой (онлайн-урок).
         """
         self._ensure_book()
         if sheet_title not in self._sheets_data:
             ws = self._book[sheet_title] if sheet_title in self._book.sheetnames else None
             data: list[list] = []
             yellow: set[tuple[int, int]] = set()  # (строка 0-индекс, колонка 0-индекс)
+            orange: set[tuple[int, int]] = set()  # оранжевые (онлайн-урок)
             if ws is not None:
                 for r_idx, row in enumerate(ws.iter_rows()):
                     rvals = []
@@ -210,9 +216,12 @@ class ScheduleParser:
                         rvals.append("" if cell.value is None else cell.value)
                         if self._is_yellow_fill(cell):
                             yellow.add((r_idx, c_idx))
+                        if self._is_orange_fill(cell):
+                            orange.add((r_idx, c_idx))
                     data.append(rvals)
             self._sheets_data[sheet_title] = data
             self._sheets_yellow[sheet_title] = yellow
+            self._sheets_orange[sheet_title] = orange
         return self._sheets_data[sheet_title]
 
     @staticmethod
@@ -227,11 +236,38 @@ class ScheduleParser:
             return False
         return rgb in ("FFFFFF00", "FFFF00")  # жёлтый
 
+    @staticmethod
+    def _is_orange_fill(cell) -> bool:
+        """Оранжевая ли заливка ячейки (маркер «онлайн-урок»).
+
+        Стандартный оранжевый — FFC000 / FFA500 и близкие. openpyxl отдаёт
+        цвет в разных форматах (AARRGGBB, RGB или обрезанный), поэтому для
+        надёжности всегда берём последние 6 символов строки цвета как RGB.
+        """
+        fill = cell.fill
+        if fill is None or fill.fill_type != "solid":
+            return False
+        try:
+            rgb = getattr(fill.start_color, "rgb", None)
+        except Exception:
+            return False
+        if not rgb:
+            return False
+        rgb6 = str(rgb).upper()[-6:]
+        return rgb6 in ("FFC000", "FFA500", "FF8C00", "FF7F00", "FF9900",
+                        "FF8000", "FFA000", "FF9F00", "F4A460", "E67E22")
+
     def _yellow_cells(self, sheet_title: str) -> set[tuple[int, int]]:
         """Индексы жёлтых ячеек листа (0-индекс), загрузив при необходимости."""
         if sheet_title not in self._sheets_yellow:
             self._sheet_rows(sheet_title)
         return self._sheets_yellow.get(sheet_title, set())
+
+    def _orange_cells(self, sheet_title: str) -> set[tuple[int, int]]:
+        """Индексы оранжевых ячеек листа (0-индекс), загрузив при необходимости."""
+        if sheet_title not in self._sheets_orange:
+            self._sheet_rows(sheet_title)
+        return self._sheets_orange.get(sheet_title, set())
 
     # --- работа с датами листов ---
     def _sheet_to_date(self, title: str) -> "datetime.date | None":
@@ -259,6 +295,7 @@ class ScheduleParser:
         self._sheet_names = None
         self._sheets_data.clear()
         self._sheets_yellow.clear()
+        self._sheets_orange.clear()
 
     def get_available_classes(self, day_sheet: str | None = None) -> list[str]:
         try:
@@ -320,6 +357,7 @@ class ScheduleParser:
         if not rows:
             return DaySchedule(day_name=day_name, lessons=[])
         yellow = self._yellow_cells(sheet_title)
+        orange = self._orange_cells(sheet_title)
         header_idx = self._find_header_row(rows)
         if header_idx is None:
             return DaySchedule(day_name=day_name, lessons=[])
@@ -424,7 +462,8 @@ class ScheduleParser:
                 if r and (ROOM_RE.match(r) or not re.fullmatch(r"\d{1,2}\.?", r)):
                     room = r
             lessons.append(Lesson(period=period, subject=subj_text, room=room,
-                              is_change=(k, class_col) in yellow))
+                              is_change=(k, class_col) in yellow,
+                              is_online=(k, class_col) in orange))
             k += 2
             slot += 1
         return DaySchedule(day_name=day_name, lessons=lessons)

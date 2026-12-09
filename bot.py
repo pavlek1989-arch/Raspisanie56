@@ -120,8 +120,9 @@ def _format_schedule_lessons(class_name: str, day) -> str:
         num = lesson.period or str(i)
         subj = lesson.subject
         mark = " ⚠️" if lesson.is_change else ""
+        online = " 🖥️ онлайн" if lesson.is_online else ""
         room = f" — каб. {lesson.room}" if lesson.room else ""
-        lines.append(f"{num}. {subj}{mark}{room}")
+        lines.append(f"{num}. {subj}{mark}{online}{room}")
     return "\n".join(lines)
 
 
