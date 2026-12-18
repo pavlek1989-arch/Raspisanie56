@@ -78,11 +78,6 @@ def build_menu_buttons() -> list[list[dict]]:
         {"type": "link", "text": "📣 Наш канал", "url": CHANNEL_URL},
     ])
 
-    # Ряд с актировкой (погодная отмена занятий) — сразу под каналом
-    buttons.append([
-        {"type": "message", "text": "🌡️ Узнать об актировке (тестовый режим)"},
-    ])
-
     # Ряд с действиями
     actions = [
         {"type": "message", "text": "Сегодня"},
