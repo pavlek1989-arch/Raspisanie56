@@ -64,6 +64,26 @@ def today_date() -> date:
     return datetime.now(ZoneInfo(TIMEZONE)).date()
 
 
+# Периоды каникул: (начало, конец, название). Инклюзивные.
+HOLIDAY_PERIODS = [
+    (date(2026, 12, 31), date(2027, 1, 9), "новогодние каникулы"),
+]
+
+
+def holiday_message(target: date) -> str | None:
+    """Возвращает сообщение «каникулы» для даты внутри каникулярного периода,
+
+    иначе None. Работает для любого запроса (сегодня/завтра/дни недели).
+    """
+    for start, end, label in HOLIDAY_PERIODS:
+        if start <= target <= end:
+            return (
+                f"🎄 {label}: {start:%d.%m} – {end:%d.%m.%Y}.\n"
+                "В этот период занятия не проводятся — расписание недоступно."
+            )
+    return None
+
+
 def build_menu_buttons() -> list[list[dict]]:
     """Собирает массив кнопок главного меню (действия + параллели).
 
@@ -129,6 +149,10 @@ def format_schedule(class_name: str, target: date, *, user_id=None) -> str:
     """
     if parser is None:
         return "Расписание временно недоступно — таблица не подключена."
+    # Каникулы — не расписание, показываем каникулярное сообщение.
+    holiday = holiday_message(target)
+    if holiday:
+        return holiday
     day = parser.get_schedule_for_date(class_name, target)
     if not day.lessons:
         # Если спрашивали про будущий учебный день — предложим уведомить о появлении.
@@ -326,7 +350,13 @@ def _resolve_target_date(tl: str) -> date | None:
 
 
 def weekend_message(target_date: date, tl: str) -> str | None:
-    """Сообщение «выходной» для субботы/воскресенья, иначе None."""
+    """Сообщение «выходной» для субботы/воскресенья, иначе None.
+
+    В каникулярный период (см. HOLIDAY_PERIODS) возвращает None — тогда
+    каникулярное сообщение покажет format_schedule.
+    """
+    if holiday_message(target_date):
+        return None
     if target_date.weekday() < 5:
         return None
     if "сегодня" in tl:
